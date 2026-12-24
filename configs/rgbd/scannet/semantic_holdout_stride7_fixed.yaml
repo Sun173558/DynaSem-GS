@@ -1,0 +1,28 @@
+inherit_from: "configs/rgbd/tum/base_config.yaml"
+
+Dataset:
+  type: scannet
+  dataset_path: "datasets/scannet/scene0000_00/"
+  image_size: [640, 480]
+  frame_stride: 7
+  heldout_frame_ids: [20, 620, 1240, 1860, 2460, 3080, 3700, 4300, 4920, 5540]
+  depth_scale: 1000.0
+  label_dir: semantic_id
+  label_format: raw
+  label_map: "datasets/scannet/scannetv2-labels.combined.tsv"
+
+Training:
+  use_gt_pose: True
+  pose_window: 0
+  segmentor: Semantic
+  remove_dynamic: True
+  geometric_filter: False
+  semantic_mapping: True
+  semantic_loss_weight: 1.0
+  post_training: False
+
+Results:
+  use_gui: False
+  use_wandb: False
+  save_dir: "results_scannet_semantic"
+  semantic_holdout: True

@@ -1,5 +1,7 @@
+import csv
 import random
 import time
+from pathlib import Path
 
 import torch
 import torch.multiprocessing as mp
@@ -7,6 +9,7 @@ from tqdm import tqdm
 
 from gaussian_splatting.gaussian_renderer import render
 from gaussian_splatting.utils.loss_utils import l1_loss, ssim
+from utils.efficiency import measure_mapping, save_mapping_timings
 from utils.logging_utils import Log
 from utils.multiprocessing_utils import clone_obj
 from utils.pose_utils import update_pose
@@ -38,6 +41,8 @@ class BackEnd(mp.Process):
         self.current_window = []
         self.initialized = not self.monocular
         self.keyframe_optimizers = None
+#############################################################################
+        self.mapping_times = []
 
     def set_hyperparams(self):
         self.save_results = self.config["Results"]["save_results"]
@@ -69,6 +74,7 @@ class BackEnd(mp.Process):
         self.post_training_iters = self.config["Training"][
             "post_training_iters"]
 
+    @measure_mapping
     def add_next_kf(self,
                     frame_idx,
                     viewpoint,
@@ -95,6 +101,7 @@ class BackEnd(mp.Process):
         while not self.backend_queue.empty():
             self.backend_queue.get()
 
+    @measure_mapping
     def initialize_map(self, cur_frame_idx, viewpoint):
         for mapping_iteration in range(self.init_itr_num):
             self.iteration_count += 1
@@ -107,7 +114,6 @@ class BackEnd(mp.Process):
                 radii,
                 depth,
                 opacity,
-                n_touched,
             ) = (
                 render_pkg["render"],
                 render_pkg["viewspace_points"],
@@ -115,7 +121,6 @@ class BackEnd(mp.Process):
                 render_pkg["radii"],
                 render_pkg["depth"],
                 render_pkg["opacity"],
-                render_pkg["n_touched"],
             )
             loss_init = get_loss_mapping(self.config,
                                          image,
@@ -148,202 +153,431 @@ class BackEnd(mp.Process):
                 self.gaussians.optimizer.step()
                 self.gaussians.optimizer.zero_grad(set_to_none=True)
 
-        self.occ_aware_visibility[cur_frame_idx] = (n_touched > 0).long()
+        # Initialization can change the point set after its final render.
+        self.occ_aware_visibility.clear()
         Log("Initialized map")
         return render_pkg
 
+    # def map(self, current_window, prune=False, iters=1):
+
+    #     if len(current_window) == 0:
+    #         return
+
+    #     viewpoint_stack = [
+    #         self.viewpoints[kf_idx] for kf_idx in current_window
+    #     ]
+    #     random_viewpoint_stack = []
+    #     frames_to_optimize = self.config["Training"]["pose_window"]
+
+    #     current_window_set = set(current_window)
+    #     for cam_idx, viewpoint in self.viewpoints.items():
+    #         if cam_idx in current_window_set:
+    #             continue
+    #         random_viewpoint_stack.append(viewpoint)
+
+    #     for _ in range(iters):
+    #         self.iteration_count += 1
+    #         self.last_sent += 1
+
+    #         loss_mapping = 0
+    #         viewspace_point_tensor_acm = []
+    #         visibility_filter_acm = []
+    #         radii_acm = []
+    #         n_touched_acm = []
+
+    #         keyframes_opt = []
+
+    #         for cam_idx in range(len(current_window)):
+    #             viewpoint = viewpoint_stack[cam_idx]
+    #             keyframes_opt.append(viewpoint)
+    #             render_pkg = render(viewpoint, self.gaussians,
+    #                                 self.pipeline_params, self.background)
+    #             (
+    #                 image,
+    #                 viewspace_point_tensor,
+    #                 visibility_filter,
+    #                 radii,
+    #                 depth,
+    #                 opacity,
+    #                 n_touched,
+    #             ) = (
+    #                 render_pkg["render"],
+    #                 render_pkg["viewspace_points"],
+    #                 render_pkg["visibility_filter"],
+    #                 render_pkg["radii"],
+    #                 render_pkg["depth"],
+    #                 render_pkg["opacity"],
+    #                 render_pkg["n_touched"],
+    #             )
+
+    #             loss_mapping += get_loss_mapping(self.config, image, depth,
+    #                                              viewpoint, opacity)
+
+    #             semantic_pkg = render(viewpoint,
+    #                                   self.gaussians,
+    #                                   self.pipeline_params,
+    #                                   self.background,
+    #                                   semantic=True)
+    #             sem_img = semantic_pkg["render"]
+
+    #             # loss_mapping += lambda_sem * get_loss_semantic(self.config, sem_img,
+    #                                             #   viewpoint)
+
+    #             viewspace_point_tensor_acm.append(viewspace_point_tensor)
+    #             visibility_filter_acm.append(visibility_filter)
+    #             radii_acm.append(radii)
+    #             n_touched_acm.append(n_touched)
+
+    #         for cam_idx in torch.randperm(len(random_viewpoint_stack))[:2]:
+    #             viewpoint = random_viewpoint_stack[cam_idx]
+    #             render_pkg = render(viewpoint, self.gaussians,
+    #                                 self.pipeline_params, self.background)
+    #             (
+    #                 image,
+    #                 viewspace_point_tensor,
+    #                 visibility_filter,
+    #                 radii,
+    #                 depth,
+    #                 opacity,
+    #                 n_touched,
+    #             ) = (
+    #                 render_pkg["render"],
+    #                 render_pkg["viewspace_points"],
+    #                 render_pkg["visibility_filter"],
+    #                 render_pkg["radii"],
+    #                 render_pkg["depth"],
+    #                 render_pkg["opacity"],
+    #                 render_pkg["n_touched"],
+    #             )
+    #             loss_mapping += get_loss_mapping(self.config, image, depth,
+    #                                              viewpoint, opacity)
+    #             viewspace_point_tensor_acm.append(viewspace_point_tensor)
+    #             visibility_filter_acm.append(visibility_filter)
+    #             radii_acm.append(radii)
+
+    #         scaling = self.gaussians.get_scaling
+    #         isotropic_loss = torch.abs(scaling -
+    #                                    scaling.mean(dim=1).view(-1, 1))
+    #         loss_mapping += 10 * isotropic_loss.mean()
+    #         loss_mapping.backward()
+    #         gaussian_split = False
+    #         ## Deinsifying / Pruning Gaussians
+    #         with torch.no_grad():
+    #             self.occ_aware_visibility = {}
+    #             for idx in range((len(current_window))):
+    #                 kf_idx = current_window[idx]
+    #                 n_touched = n_touched_acm[idx]
+    #                 self.occ_aware_visibility[kf_idx] = (n_touched > 0).long()
+
+    #             # # compute the visibility of the gaussians
+    #             # # Only prune on the last iteration and when we have full window
+    #             if prune:
+    #                 if len(current_window
+    #                        ) == self.config["Training"]["window_size"]:
+    #                     prune_mode = self.config["Training"]["prune_mode"]
+    #                     prune_coviz = 3
+    #                     self.gaussians.n_obs.fill_(0)
+    #                     for window_idx, visibility in self.occ_aware_visibility.items(
+    #                     ):
+    #                         self.gaussians.n_obs += visibility.cpu()
+    #                     to_prune = None
+    #                     if prune_mode == "odometry":
+    #                         to_prune = self.gaussians.n_obs < 3
+    #                         # make sure we don't split the gaussians, break here.
+    #                     if prune_mode == "slam":
+    #                         # only prune keyframes which are relatively new
+    #                         sorted_window = sorted(current_window,
+    #                                                reverse=True)
+    #                         mask = self.gaussians.unique_kfIDs >= sorted_window[
+    #                             2]
+    #                         if not self.initialized:
+    #                             mask = self.gaussians.unique_kfIDs >= 0
+    #                         to_prune = torch.logical_and(
+    #                             self.gaussians.n_obs <= prune_coviz, mask)
+    #                     if to_prune is not None and self.monocular:
+    #                         self.gaussians.prune_points(to_prune.cuda())
+    #                         for idx in range((len(current_window))):
+    #                             current_idx = current_window[idx]
+    #                             self.occ_aware_visibility[current_idx] = (
+    #                                 self.occ_aware_visibility[current_idx]
+    #                                 [~to_prune])
+    #                     if not self.initialized:
+    #                         self.initialized = True
+    #                         Log("Initialized SLAM")
+    #                     ## make sure we don't split the gaussians, break here.
+    #                 return False
+
+    #             for idx in range(len(viewspace_point_tensor_acm)):
+    #                 self.gaussians.max_radii2D[
+    #                     visibility_filter_acm[idx]] = torch.max(
+    #                         self.gaussians.max_radii2D[
+    #                             visibility_filter_acm[idx]],
+    #                         radii_acm[idx][visibility_filter_acm[idx]],
+    #                     )
+    #                 self.gaussians.add_densification_stats(
+    #                     viewspace_point_tensor_acm[idx],
+    #                     visibility_filter_acm[idx])
+
+    #             update_gaussian = (
+    #                 self.iteration_count %
+    #                 self.gaussian_update_every == self.gaussian_update_offset)
+    #             if update_gaussian:
+    #                 self.gaussians.densify_and_prune(
+    #                     self.opt_params.densify_grad_threshold,
+    #                     self.gaussian_th,
+    #                     self.gaussian_extent,
+    #                     self.size_threshold,
+    #                 )
+    #                 gaussian_split = True
+
+    #             ## Opacity reset
+    #             if (self.iteration_count %
+    #                     self.gaussian_reset) == 0 and (not update_gaussian):
+    #                 Log("Resetting the opacity of non-visible Gaussians")
+    #                 self.gaussians.reset_opacity_nonvisible(
+    #                     visibility_filter_acm)
+    #                 gaussian_split = True
+
+    #             self.gaussians.optimizer.step()
+    #             self.gaussians.optimizer.zero_grad(set_to_none=True)
+    #             self.gaussians.update_learning_rate(self.iteration_count)
+    #             self.keyframe_optimizers.step()
+    #             self.keyframe_optimizers.zero_grad(set_to_none=True)
+    #             # Pose update
+    #             for cam_idx in range(
+    #                     min(frames_to_optimize, len(current_window))):
+    #                 viewpoint = viewpoint_stack[cam_idx]
+    #                 if viewpoint.uid == 0:
+    #                     continue
+    #                 update_pose(viewpoint)
+
+
+    #     if torch.cuda.is_available():
+    #         torch.cuda.synchronize()  # 确保当前优化的所有 GPU 计算彻底完成
+    #     map_end = time.perf_counter()
+
+    #     elapsed_ms = (map_end - map_start) * 1000
+    #     self.mapping_times.append(elapsed_ms)
+    #     return gaussian_split
+
+###########################################################################################################
+    @measure_mapping
     def map(self, current_window, prune=False, iters=1):
-        if len(current_window) == 0:
-            return
+        import time
+        import torch
 
-        viewpoint_stack = [
-            self.viewpoints[kf_idx] for kf_idx in current_window
-        ]
-        random_viewpoint_stack = []
-        frames_to_optimize = self.config["Training"]["pose_window"]
+        # 1. 在最外层直接开启计时，无任何侵入性
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        map_start = time.perf_counter()
 
-        current_window_set = set(current_window)
-        for cam_idx, viewpoint in self.viewpoints.items():
-            if cam_idx in current_window_set:
-                continue
-            random_viewpoint_stack.append(viewpoint)
+        try:
+            # ====================================================
+            # 2. 下面是你原本 map() 里面所有的、一模一样的业务代码
+            # ====================================================
+            if len(current_window) == 0:
+                return False  # 即使这里提早 return，计时也能被 finally 完美捕捉
 
-        for _ in range(iters):
-            self.iteration_count += 1
-            self.last_sent += 1
+            viewpoint_stack = [
+                self.viewpoints[kf_idx] for kf_idx in current_window
+            ]
+            random_viewpoint_stack = []
+            frames_to_optimize = self.config["Training"]["pose_window"]
 
-            loss_mapping = 0
-            viewspace_point_tensor_acm = []
-            visibility_filter_acm = []
-            radii_acm = []
-            n_touched_acm = []
+            current_window_set = set(current_window)
+            for cam_idx, viewpoint in self.viewpoints.items():
+                if cam_idx in current_window_set:
+                    continue
+                random_viewpoint_stack.append(viewpoint)
 
-            keyframes_opt = []
+            for _ in range(iters):
+                self.iteration_count += 1
+                self.last_sent += 1
 
-            for cam_idx in range(len(current_window)):
-                viewpoint = viewpoint_stack[cam_idx]
-                keyframes_opt.append(viewpoint)
-                render_pkg = render(viewpoint, self.gaussians,
-                                    self.pipeline_params, self.background)
-                (
-                    image,
-                    viewspace_point_tensor,
-                    visibility_filter,
-                    radii,
-                    depth,
-                    opacity,
-                    n_touched,
-                ) = (
-                    render_pkg["render"],
-                    render_pkg["viewspace_points"],
-                    render_pkg["visibility_filter"],
-                    render_pkg["radii"],
-                    render_pkg["depth"],
-                    render_pkg["opacity"],
-                    render_pkg["n_touched"],
-                )
+                loss_mapping = 0
+                viewspace_point_tensor_acm = []
+                visibility_filter_acm = []
+                radii_acm = []
+                n_touched_acm = []
 
-                loss_mapping += get_loss_mapping(self.config, image, depth,
-                                                 viewpoint, opacity)
+                keyframes_opt = []
 
-                semantic_pkg = render(viewpoint,
-                                      self.gaussians,
-                                      self.pipeline_params,
-                                      self.background,
-                                      semantic=True)
-                sem_img = semantic_pkg["render"]
-
-                loss_mapping += get_loss_semantic(self.config, sem_img,
-                                                  viewpoint)
-
-                viewspace_point_tensor_acm.append(viewspace_point_tensor)
-                visibility_filter_acm.append(visibility_filter)
-                radii_acm.append(radii)
-                n_touched_acm.append(n_touched)
-
-            for cam_idx in torch.randperm(len(random_viewpoint_stack))[:2]:
-                viewpoint = random_viewpoint_stack[cam_idx]
-                render_pkg = render(viewpoint, self.gaussians,
-                                    self.pipeline_params, self.background)
-                (
-                    image,
-                    viewspace_point_tensor,
-                    visibility_filter,
-                    radii,
-                    depth,
-                    opacity,
-                    n_touched,
-                ) = (
-                    render_pkg["render"],
-                    render_pkg["viewspace_points"],
-                    render_pkg["visibility_filter"],
-                    render_pkg["radii"],
-                    render_pkg["depth"],
-                    render_pkg["opacity"],
-                    render_pkg["n_touched"],
-                )
-                loss_mapping += get_loss_mapping(self.config, image, depth,
-                                                 viewpoint, opacity)
-                viewspace_point_tensor_acm.append(viewspace_point_tensor)
-                visibility_filter_acm.append(visibility_filter)
-                radii_acm.append(radii)
-
-            scaling = self.gaussians.get_scaling
-            isotropic_loss = torch.abs(scaling -
-                                       scaling.mean(dim=1).view(-1, 1))
-            loss_mapping += 10 * isotropic_loss.mean()
-            loss_mapping.backward()
-            gaussian_split = False
-            ## Deinsifying / Pruning Gaussians
-            with torch.no_grad():
-                self.occ_aware_visibility = {}
-                for idx in range((len(current_window))):
-                    kf_idx = current_window[idx]
-                    n_touched = n_touched_acm[idx]
-                    self.occ_aware_visibility[kf_idx] = (n_touched > 0).long()
-
-                # # compute the visibility of the gaussians
-                # # Only prune on the last iteration and when we have full window
-                if prune:
-                    if len(current_window
-                           ) == self.config["Training"]["window_size"]:
-                        prune_mode = self.config["Training"]["prune_mode"]
-                        prune_coviz = 3
-                        self.gaussians.n_obs.fill_(0)
-                        for window_idx, visibility in self.occ_aware_visibility.items(
-                        ):
-                            self.gaussians.n_obs += visibility.cpu()
-                        to_prune = None
-                        if prune_mode == "odometry":
-                            to_prune = self.gaussians.n_obs < 3
-                            # make sure we don't split the gaussians, break here.
-                        if prune_mode == "slam":
-                            # only prune keyframes which are relatively new
-                            sorted_window = sorted(current_window,
-                                                   reverse=True)
-                            mask = self.gaussians.unique_kfIDs >= sorted_window[
-                                2]
-                            if not self.initialized:
-                                mask = self.gaussians.unique_kfIDs >= 0
-                            to_prune = torch.logical_and(
-                                self.gaussians.n_obs <= prune_coviz, mask)
-                        if to_prune is not None and self.monocular:
-                            self.gaussians.prune_points(to_prune.cuda())
-                            for idx in range((len(current_window))):
-                                current_idx = current_window[idx]
-                                self.occ_aware_visibility[current_idx] = (
-                                    self.occ_aware_visibility[current_idx]
-                                    [~to_prune])
-                        if not self.initialized:
-                            self.initialized = True
-                            Log("Initialized SLAM")
-                        # # make sure we don't split the gaussians, break here.
-                    return False
-
-                for idx in range(len(viewspace_point_tensor_acm)):
-                    self.gaussians.max_radii2D[
-                        visibility_filter_acm[idx]] = torch.max(
-                            self.gaussians.max_radii2D[
-                                visibility_filter_acm[idx]],
-                            radii_acm[idx][visibility_filter_acm[idx]],
-                        )
-                    self.gaussians.add_densification_stats(
-                        viewspace_point_tensor_acm[idx],
-                        visibility_filter_acm[idx])
-
-                update_gaussian = (
-                    self.iteration_count %
-                    self.gaussian_update_every == self.gaussian_update_offset)
-                if update_gaussian:
-                    self.gaussians.densify_and_prune(
-                        self.opt_params.densify_grad_threshold,
-                        self.gaussian_th,
-                        self.gaussian_extent,
-                        self.size_threshold,
-                    )
-                    gaussian_split = True
-
-                ## Opacity reset
-                if (self.iteration_count %
-                        self.gaussian_reset) == 0 and (not update_gaussian):
-                    Log("Resetting the opacity of non-visible Gaussians")
-                    self.gaussians.reset_opacity_nonvisible(
-                        visibility_filter_acm)
-                    gaussian_split = True
-
-                self.gaussians.optimizer.step()
-                self.gaussians.optimizer.zero_grad(set_to_none=True)
-                self.gaussians.update_learning_rate(self.iteration_count)
-                self.keyframe_optimizers.step()
-                self.keyframe_optimizers.zero_grad(set_to_none=True)
-                # Pose update
-                for cam_idx in range(
-                        min(frames_to_optimize, len(current_window))):
+                for cam_idx in range(len(current_window)):
                     viewpoint = viewpoint_stack[cam_idx]
-                    if viewpoint.uid == 0:
-                        continue
-                    update_pose(viewpoint)
-        return gaussian_split
+                    keyframes_opt.append(viewpoint)
+                    render_pkg = render(viewpoint, self.gaussians,
+                                        self.pipeline_params, self.background)
+                    (
+                        image,
+                        viewspace_point_tensor,
+                        visibility_filter,
+                        radii,
+                        depth,
+                        opacity,
+                        n_touched,
+                    ) = (
+                        render_pkg["render"],
+                        render_pkg["viewspace_points"],
+                        render_pkg["visibility_filter"],
+                        render_pkg["radii"],
+                        render_pkg["depth"],
+                        render_pkg["opacity"],
+                        render_pkg["n_touched"],
+                    )
+
+                    loss_mapping += get_loss_mapping(self.config, image, depth,
+                                                     viewpoint, opacity)
+
+                    if self.gaussians.semantic_mapping:
+                        sem_img = render(
+                            viewpoint, self.gaussians, self.pipeline_params,
+                            self.background, semantic=True,
+                        )["render"]
+                        weight = self.config["Training"].get("semantic_loss_weight", 0)
+                        if weight:
+                            loss_mapping += weight * get_loss_semantic(
+                                self.config, sem_img, viewpoint
+                            )
+
+                    viewspace_point_tensor_acm.append(viewspace_point_tensor)
+                    visibility_filter_acm.append(visibility_filter)
+                    radii_acm.append(radii)
+                    n_touched_acm.append(n_touched)
+
+                for cam_idx in torch.randperm(len(random_viewpoint_stack))[:2]:
+                    viewpoint = random_viewpoint_stack[cam_idx]
+                    render_pkg = render(viewpoint, self.gaussians,
+                                        self.pipeline_params, self.background)
+                    (
+                        image,
+                        viewspace_point_tensor,
+                        visibility_filter,
+                        radii,
+                        depth,
+                        opacity,
+                        n_touched,
+                    ) = (
+                        render_pkg["render"],
+                        render_pkg["viewspace_points"],
+                        render_pkg["visibility_filter"],
+                        render_pkg["radii"],
+                        render_pkg["depth"],
+                        render_pkg["opacity"],
+                        render_pkg["n_touched"],
+                    )
+                    loss_mapping += get_loss_mapping(self.config, image, depth,
+                                                     viewpoint, opacity)
+                    viewspace_point_tensor_acm.append(viewspace_point_tensor)
+                    visibility_filter_acm.append(visibility_filter)
+                    radii_acm.append(radii)
+
+                scaling = self.gaussians.get_scaling
+                isotropic_loss = torch.abs(scaling -
+                                           scaling.mean(dim=1).view(-1, 1))
+                loss_mapping += 10 * isotropic_loss.mean()
+                loss_mapping.backward()
+                gaussian_split = False
+                
+                with torch.no_grad():
+                    self.occ_aware_visibility = {}
+                    for idx in range((len(current_window))):
+                        kf_idx = current_window[idx]
+                        n_touched = n_touched_acm[idx]
+                        self.occ_aware_visibility[kf_idx] = (n_touched > 0).long()
+
+                    if prune:
+                        if len(current_window
+                               ) == self.config["Training"]["window_size"]:
+                            prune_mode = self.config["Training"]["prune_mode"]
+                            prune_coviz = 3
+                            self.gaussians.n_obs.fill_(0)
+                            for window_idx, visibility in self.occ_aware_visibility.items():
+                                self.gaussians.n_obs += visibility.cpu()
+                            to_prune = None
+                            if prune_mode == "odometry":
+                                to_prune = self.gaussians.n_obs < 3
+                            if prune_mode == "slam":
+                                sorted_window = sorted(current_window,
+                                                       reverse=True)
+                                mask = self.gaussians.unique_kfIDs >= sorted_window[2]
+                                if not self.initialized:
+                                    mask = self.gaussians.unique_kfIDs >= 0
+                                to_prune = torch.logical_and(
+                                    self.gaussians.n_obs <= prune_coviz, mask)
+                            if to_prune is not None and self.monocular:
+                                self.gaussians.prune_points(to_prune.cuda())
+                                for idx in range((len(current_window))):
+                                    current_idx = current_window[idx]
+                                    self.occ_aware_visibility[current_idx] = (
+                                        self.occ_aware_visibility[current_idx]
+                                        [~to_prune])
+                            if not self.initialized:
+                                self.initialized = True
+                                Log("Initialized SLAM")
+                            return False  # 即使这里直接 return，计时也会被 finally 捕获！
+
+                    for idx in range(len(viewspace_point_tensor_acm)):
+                        self.gaussians.max_radii2D[
+                            visibility_filter_acm[idx]] = torch.max(
+                                self.gaussians.max_radii2D[
+                                    visibility_filter_acm[idx]],
+                                radii_acm[idx][visibility_filter_acm[idx]],
+                            )
+                        self.gaussians.add_densification_stats(
+                            viewspace_point_tensor_acm[idx],
+                            visibility_filter_acm[idx])
+
+                    update_gaussian = (
+                        self.iteration_count %
+                        self.gaussian_update_every == self.gaussian_update_offset)
+                    if update_gaussian:
+                        self.gaussians.densify_and_prune(
+                            self.opt_params.densify_grad_threshold,
+                            self.gaussian_th,
+                            self.gaussian_extent,
+                            self.size_threshold,
+                        )
+                        # These masks index the Gaussian set before densification.
+                        self.occ_aware_visibility.clear()
+                        gaussian_split = True
+
+                    if (self.iteration_count %
+                            self.gaussian_reset) == 0 and (not update_gaussian):
+                        Log("Resetting the opacity of non-visible Gaussians")
+                        self.gaussians.reset_opacity_nonvisible(
+                            visibility_filter_acm)
+                        gaussian_split = True
+
+                    self.gaussians.optimizer.step()
+                    self.gaussians.optimizer.zero_grad(set_to_none=True)
+                    self.gaussians.update_learning_rate(self.iteration_count)
+                    self.keyframe_optimizers.step()
+                    self.keyframe_optimizers.zero_grad(set_to_none=True)
+                    
+                    for cam_idx in range(
+                            min(frames_to_optimize, len(current_window))):
+                        viewpoint = viewpoint_stack[cam_idx]
+                        if viewpoint.uid == 0:
+                            continue
+                        update_pose(viewpoint)
+
+            return gaussian_split
+
+        finally:
+            # ====================================================
+            # 3. 无论上面怎么 return（哪怕是出错了），最后强制执行这里
+            # ====================================================
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            map_end = time.perf_counter()
+
+            elapsed_ms = (map_end - map_start) * 1000
+            self.mapping_times.append(elapsed_ms)
+
+
+
+
+
 
     def color_refinement(self):
         Log("Starting color refinement")
@@ -388,6 +622,17 @@ class BackEnd(mp.Process):
         if tag is None:
             tag = "sync_backend"
 
+        results = self.config["Results"]
+        if "efficiency_start" in results and tag in ("init", "keyframe", "efficiency_done"):
+            path = Path(results["save_dir"]) / "efficiency" / "gaussians.csv"
+            write_header = not path.exists()
+            with path.open("a", newline="") as file:
+                writer = csv.writer(file)
+                if write_header:
+                    writer.writerow(["elapsed_s", "event", "num_gaussians"])
+                writer.writerow([time.perf_counter() - results["efficiency_start"],
+                                 tag, self.gaussians.get_xyz.shape[0]])
+
         msg = [
             tag,
             clone_obj(self.gaussians), self.occ_aware_visibility, keyframes
@@ -417,6 +662,15 @@ class BackEnd(mp.Process):
                     break
                 elif data[0] == "pause":
                     self.pause = True
+                elif data[0] == "efficiency_finish":
+                    self.pause = True
+                    torch.cuda.synchronize()
+                    save_mapping_timings(self)
+                    self.push_to_frontend("efficiency_done")
+                elif data[0] == "semantic_holdout_finish":
+                    self.pause = True
+                    torch.cuda.synchronize()
+                    self.push_to_frontend("semantic_holdout_done")
                 elif data[0] == "unpause":
                     self.pause = False
                 elif data[0] == "color_refinement":

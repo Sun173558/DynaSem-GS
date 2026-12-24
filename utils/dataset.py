@@ -224,6 +224,7 @@ class MonocularDataset(BaseDataset):
         )
         # distortion parameters
         self.disorted = calibration["distorted"]
+        self.rectify_registered_depth = calibration.get("rectify_registered_depth", False)
         self.dist_coeffs = np.array(
             [
                 calibration["k1"],
@@ -267,6 +268,8 @@ class MonocularDataset(BaseDataset):
         if self.has_depth:
             depth_path = self.depth_paths[idx]
             depth = np.array(Image.open(depth_path)) / self.depth_scale
+            if self.disorted and self.rectify_registered_depth:
+                depth = cv2.remap(depth, self.map1x, self.map1y, cv2.INTER_NEAREST)
 
         image = (
             torch.from_numpy(image / 255.0)
@@ -520,6 +523,9 @@ class RealsenseDataset(BaseDataset):
 
 
 def load_dataset(args, path, config):
+    if config["Dataset"]["type"] == "scannet":
+        from utils.scannet_dataset import ScanNetDataset
+        return ScanNetDataset(config)
     if config["Dataset"]["type"] == "tum":
         return TUMDataset(args, path, config)
     elif config["Dataset"]["type"] == "replica":

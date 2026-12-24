@@ -82,11 +82,21 @@ def render(viewpoint_camera,
         scales = pc.get_scaling
     rotations = pc.get_rotation
 
+    cam_rot_delta = viewpoint_camera.cam_rot_delta
+    cam_trans_delta = viewpoint_camera.cam_trans_delta
+
     # If precomputed colors are provided, use them. Otherwise, if it is desired to precompute colors
     # from SHs in Python, do it. If not, then SH -> RGB conversion will be done by rasterizer.
     shs = None
     if semantic:
         shs = pc.get_semantics
+        # means3D = means3D.detach()
+        # means2D = means2D.detach()
+        # opacity = opacity.detach()
+        # scales = scales.detach()
+        # rotations = rotations.detach()
+        cam_rot_delta = cam_rot_delta.detach()
+        cam_trans_delta = cam_trans_delta.detach()
     else:
         shs = pc.get_features
 
@@ -101,8 +111,8 @@ def render(viewpoint_camera,
             scales=scales[mask],
             rotations=rotations[mask],
             cov3D_precomp=None,
-            theta=viewpoint_camera.cam_rot_delta,
-            rho=viewpoint_camera.cam_trans_delta,
+            theta=cam_rot_delta,
+            rho=cam_trans_delta,
         )
     else:
         rendered_image, radii, depth, opacity, n_touched = rasterizer(
@@ -114,8 +124,8 @@ def render(viewpoint_camera,
             scales=scales,
             rotations=rotations,
             cov3D_precomp=None,
-            theta=viewpoint_camera.cam_rot_delta,
-            rho=viewpoint_camera.cam_trans_delta,
+            theta=cam_rot_delta,
+            rho=cam_trans_delta,
         )
 
     # Those Gaussians that were frustum culled or had a radius of 0 were not visible.

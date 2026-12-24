@@ -22,7 +22,10 @@ class Camera(nn.Module):
                  image_height,
                  image_width,
                  device="cuda:0",
-                 segmentor=None):
+                 segmentor=None,
+                 seg_dynamic=True,
+                 semantic_image=True,
+                 semantic_overlay=True):
         super(Camera, self).__init__()
         self.uid = uid
         self.device = device
@@ -36,10 +39,13 @@ class Camera(nn.Module):
         self.original_image = color
         if segmentor is not None:
             segmentor.segment_image(color)
-            self.dynamic_mask = segmentor.get_dynamic_mask()
-            self.original_image[:, self.dynamic_mask] = 0
-            self.semantic_image = segmentor.get_semantic_image()
-            self.semantic_overlay = segmentor.get_overlay_image(alpha=0.7)
+            if seg_dynamic:
+                self.dynamic_mask = segmentor.get_dynamic_mask()
+                self.original_image[:, self.dynamic_mask] = 0
+            else:
+                self.dynamic_mask = torch.zeros_like(color[0], dtype=torch.bool)
+            self.semantic_image = segmentor.get_semantic_image() if semantic_image else None
+            self.semantic_overlay = segmentor.get_overlay_image(alpha=0.7) if semantic_overlay else None
         self.depth = depth
         self.grad_mask = None
 
@@ -65,7 +71,8 @@ class Camera(nn.Module):
         self.projection_matrix = projection_matrix.to(device=device)
 
     @staticmethod
-    def init_from_dataset(dataset, idx, projection_matrix, segmentor=None):
+    def init_from_dataset(dataset, idx, projection_matrix, segmentor=None, seg_dynamic=True,
+                          semantic_image=True, semantic_overlay=True):
         gt_color, gt_depth, gt_pose = dataset[idx]
         return Camera(idx,
                       gt_color,
@@ -81,7 +88,10 @@ class Camera(nn.Module):
                       dataset.height,
                       dataset.width,
                       device=dataset.device,
-                      segmentor=segmentor)
+                      segmentor=segmentor,
+                      seg_dynamic=seg_dynamic,
+                      semantic_image=semantic_image,
+                      semantic_overlay=semantic_overlay)
 
     @staticmethod
     def init_from_gui(uid, T, FoVx, FoVy, fx, fy, cx, cy, H, W):

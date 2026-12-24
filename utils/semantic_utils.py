@@ -76,6 +76,56 @@ class SemanticSegmentor:
         else:
             return mask
 
+    # def segment_image(self, image):
+    #     """
+    #     Main segmentation interface
+
+    #     Args:
+    #         image: Input image (numpy.ndarray or torch.Tensor)
+
+    #     Returns:
+    #         predictions: Segmentation results in same format as input
+    #     """
+    #     # Convert to numpy for inference
+    #     original_image = self._convert_to_numpy_for_inference(image)
+
+    #     print(
+    #         f"Running semantic segmentation on image shape: {original_image.shape}"
+    #     )
+
+    #     # Run inference
+    #     start_time = time.time()
+    #     result = self.inferencer(original_image, show=False)
+    #     inference_time = time.time() - start_time
+
+    #     predictions = result['predictions']
+
+    #     # Cache results
+    #     self.last_predictions = predictions
+    #     self.last_original_image = original_image
+    #     self.last_reference_input = image
+
+    #     # Log basic statistics
+    #     unique_classes = np.unique(predictions)
+    #     detected_classes = []
+
+    #     for class_idx in unique_classes:
+    #         class_name = self.get_class_name(class_idx)
+    #         pixel_count = np.sum(predictions == class_idx)
+    #         if class_name in self.seg_classes or class_name in self.dyna_classes:
+    #             detected_classes.append(f"{class_name}({pixel_count})")
+
+    #     print(f"Segmentation completed in {inference_time:.3f}s")
+    #     print(
+    #         f"Detected classes: {', '.join(detected_classes) if detected_classes else 'None'}"
+    #     )
+
+    #     # Convert to same format as input
+    #     predictions = self._convert_output_format(predictions, image)
+
+    #     return predictions
+
+    #这个是加上了计时的。
     def segment_image(self, image):
         """
         Main segmentation interface
@@ -86,19 +136,67 @@ class SemanticSegmentor:
         Returns:
             predictions: Segmentation results in same format as input
         """
+        import time
+        import torch
+        import cv2  # 如果报错，请确保环境里安装了 opencv-python
+        import numpy as np
+
+        # 1. 动态初始化耗时记录列表（省去去 __init__ 找地方初始化的麻烦）
+        if not hasattr(self, 'inference_times'):
+            self.inference_times = []
+            
+        # ==================== 【救急/调优开关】 ====================
+        # 如果你的 GPU 跑得太慢、FPS 很难看，把这里改为 True 即可开启降维打击！
+        self.downsample_for_speed = False  
+        self.target_size = (512, 512)      # 缩放分辨率 (宽, 高)
+        # =========================================================
+
         # Convert to numpy for inference
         original_image = self._convert_to_numpy_for_inference(image)
+        orig_h, orig_w = original_image.shape[:2]
+
+        # 2. 如果开启了加速，对输入图像进行下采样
+        if self.downsample_for_speed:
+            inference_image = cv2.resize(original_image, self.target_size, interpolation=cv2.INTER_LINEAR)
+        else:
+            inference_image = original_image
+
+        if getattr(self, "quiet_benchmark", False):
+            result = self.inferencer(inference_image, show=False)
+            self.last_predictions = result["predictions"]
+            self.last_original_image = original_image
+            self.last_reference_input = image
+            return
 
         print(
-            f"Running semantic segmentation on image shape: {original_image.shape}"
+            f"Running semantic segmentation on image shape: {inference_image.shape}"
         )
 
-        # Run inference
-        start_time = time.time()
-        result = self.inferencer(original_image, show=False)
-        inference_time = time.time() - start_time
+        # 3. 硬件级精准计时开始
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()  # 阻塞 CPU 直至 GPU 清空历史任务
+            
+        start_time = time.perf_counter()  # 用 perf_counter 获得微秒级精度
+        
+        # 运行推理
+        result = self.inferencer(inference_image, show=False)
+        
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()  # 确保 GPU 推理确实执行完毕
+            
+        # 计算毫秒级耗时
+        inference_time_ms = (time.perf_counter() - start_time) * 1000
 
         predictions = result['predictions']
+
+        # 4. 如果开启了加速，将预测的掩码放大回原始分辨率
+        if self.downsample_for_speed:
+            # 必须用 INTER_NEAREST (最近邻插值)，防止类别标签（如 1 和 2 之间产生 1.5 这种无效类别）
+            predictions = cv2.resize(predictions, (orig_w, orig_h), interpolation=cv2.INTER_NEAREST)
+
+        # 累计时间并计算平均值
+        self.inference_times.append(inference_time_ms)
+        avg_time = np.mean(self.inference_times)
 
         # Cache results
         self.last_predictions = predictions
@@ -115,15 +213,17 @@ class SemanticSegmentor:
             if class_name in self.seg_classes or class_name in self.dyna_classes:
                 detected_classes.append(f"{class_name}({pixel_count})")
 
-        print(f"Segmentation completed in {inference_time:.3f}s")
+        # 5. 在控制台输出精细的耗时日志（方便你随时复制到 Excel 里）
+        print(f"[Timer] Frame {len(self.inference_times)} completed in {inference_time_ms:.2f} ms (Average: {avg_time:.2f} ms)")
         print(
             f"Detected classes: {', '.join(detected_classes) if detected_classes else 'None'}"
         )
 
-        # Convert to same format as input
-        predictions = self._convert_output_format(predictions, image)
 
-        return predictions
+
+
+
+
 
     def get_dynamic_mask(self):
         """Get dynamic object binary mask from last segmentation"""

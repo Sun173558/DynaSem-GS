@@ -91,11 +91,22 @@ def get_loss_mapping(config, image, depth, viewpoint, opacity, initialization=Fa
     return get_loss_mapping_rgbd(config, image_ab, depth, viewpoint)
 
 
+# def get_loss_semantic(config, semimg, viewpoint):
+#     gt_image = viewpoint.semantic_image.cuda()
+#     rgb_boundary_threshold = config["Training"]["rgb_boundary_threshold"]
+
+#     # Use original_image to derive valid mask, so both semantic and depth dynamic
+#     # pixels (zeroed out in original_image) are excluded — consistent with get_loss_mapping_rgb
+#     _, h, w = gt_image.shape
+#     mask_shape = (1, h, w)
+#     rgb_pixel_mask = (viewpoint.original_image.sum(dim=0) > rgb_boundary_threshold).view(*mask_shape)
+
+#     l1_rgb = torch.abs(semimg * rgb_pixel_mask - gt_image * rgb_pixel_mask)
+#     return l1_rgb.mean()
+
+
 def get_loss_semantic(config, semimg, viewpoint):
     gt_image = viewpoint.semantic_image.cuda()
-    # _, h, w = gt_image.shape
-    # mask_shape = (1, h, w)
-    # rgb_boundary_threshold = config["Training"]["rgb_boundary_threshold"]
 
     rgb_pixel_mask = ~viewpoint.dynamic_mask
     l1_rgb = torch.abs(semimg * rgb_pixel_mask - gt_image * rgb_pixel_mask)

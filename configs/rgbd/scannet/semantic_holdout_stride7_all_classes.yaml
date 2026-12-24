@@ -1,0 +1,10 @@
+inherit_from: "configs/rgbd/scannet/semantic_holdout_stride7_fixed.yaml"
+
+Dataset:
+  semantic_eval_expanded_classes: True
+
+Training:
+  semantic_map_all_classes: True
+
+Results:
+  save_dir: "results_scannet_semantic_all_classes"

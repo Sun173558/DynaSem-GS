@@ -3,6 +3,7 @@ import sys
 import time
 from argparse import ArgumentParser
 from datetime import datetime
+from pathlib import Path
 
 import torch
 import torch.multiprocessing as mp
@@ -15,6 +16,7 @@ from gaussian_splatting.utils.system_utils import mkdir_p
 from gui import gui_utils, slam_gui
 from utils.config_utils import load_config
 from utils.dataset import load_dataset
+from utils.efficiency import EfficiencyRun
 from utils.eval_utils import eval_ate, eval_rendering, save_gaussians
 from utils.logging_utils import Log
 from utils.multiprocessing_utils import FakeQueue
@@ -56,6 +58,20 @@ class SLAM:
         self.dataset = load_dataset(model_params,
                                     model_params.source_path,
                                     config=config)
+        training = config["Training"]
+        experiment = training.get("tracking_pose_experiment")
+        if experiment:
+            if "max_input_frames" in experiment:
+                self.dataset.num_imgs = min(len(self.dataset), experiment["max_input_frames"])
+            start_frame, end_frame = experiment["frame_range"]
+            if not 0 < start_frame <= end_frame < len(self.dataset):
+                raise ValueError("Tracking perturbation interval is outside the dataset.")
+            if (save_dir is None or self.monocular or training.get("use_gt_pose")
+                    or any(training.get(key) for key in (
+                        "pose_probe_frames", "mapping_probe_shift_cm",
+                        "mapping_probe_yaw_deg", "mapping_probe_log",
+                    ))):
+                raise ValueError("Tracking perturbation requires RGB-D pose estimation, a result directory, and disabled static probes.")
 
         self.gaussians.training_setup(opt_params)
 
@@ -113,9 +129,77 @@ class SLAM:
             gui_process.start()
             time.sleep(5)
 
+        efficiency = None
+        semantic_holdout = config["Results"].get("semantic_holdout", False)
+        dynamic_holdout = config["Results"].get("dynamic_semantic_holdout", [])
+        if dynamic_holdout:
+            if save_dir is None or config["Training"].get("use_gt_pose", False):
+                raise ValueError("Dynamic holdout requires saved, estimated-pose mapping.")
+            if min(dynamic_holdout) <= 0 or max(dynamic_holdout) >= len(self.dataset):
+                raise ValueError("Dynamic holdout frame ID is outside the usable range.")
+            self.frontend.segmentor.quiet_benchmark = True
+        if semantic_holdout:
+            if save_dir is None or config["Dataset"]["type"] != "scannet":
+                raise ValueError("Semantic holdout requires a saved ScanNet run.")
+            from utils.semantic_holdout import evaluate_holdout, prepare_holdout
+
+            semantic_output = Path(save_dir) / "semantic_eval"
+            heldout_labels = prepare_holdout(self.dataset, config["Dataset"])
+            self.frontend.segmentor.quiet_benchmark = True
+        if config["Results"].get("measure_efficiency", False):
+            if save_dir is None:
+                raise ValueError("Efficiency measurement requires save_results.")
+            efficiency = EfficiencyRun(save_dir, config["Results"].get("efficiency_gpu", 0))
+            config["Results"]["efficiency_start"] = efficiency.start
+            self.frontend.efficiency_frame_times = []
+            self.frontend.efficiency_tracking_events = []
         backend_process.start()
-        self.frontend.run()
-        backend_queue.put(["pause"])
+        try:
+            self.frontend.run()
+            if semantic_holdout or dynamic_holdout:
+                backend_queue.put(["semantic_holdout_finish"])
+                while True:
+                    message = frontend_queue.get(timeout=120)
+                    self.frontend.sync_backend(message)
+                    if message[0] == "semantic_holdout_done":
+                        break
+                if dynamic_holdout:
+                    from utils.dynamic_semantic_cross_view import evaluate_dynamic
+                    evaluate_dynamic(self.dataset, self.frontend, self.pipeline_params,
+                                     self.background, Path(save_dir), dynamic_holdout)
+                    return
+                evaluate_holdout(
+                    self.dataset, heldout_labels, self.frontend.segmentor,
+                    self.frontend.gaussians, self.pipeline_params, self.background,
+                    semantic_output, config["Dataset"],
+                )
+                Log(f"Saved held-out semantic metrics and images to {semantic_output}")
+                return
+            elif efficiency is not None:
+                backend_queue.put(["efficiency_finish"])
+                while True:
+                    message = frontend_queue.get(timeout=120)
+                    self.frontend.sync_backend(message)
+                    if message[0] == "efficiency_done":
+                        break
+                torch.cuda.synchronize()
+                efficiency.finish(
+                    len(self.frontend.cameras), len(self.dataset),
+                    self.frontend.efficiency_frame_times,
+                    self.frontend.gaussians.get_xyz.shape[0],
+                    self.frontend.efficiency_tracking_events,
+                )
+            else:
+                backend_queue.put(["pause"])
+        finally:
+            if efficiency is not None:
+                efficiency.stop.set()
+            if semantic_holdout or dynamic_holdout:
+                backend_queue.put(["stop"])
+                backend_process.join(timeout=30)
+                if backend_process.is_alive():
+                    backend_process.terminate()
+                    backend_process.join()
 
         end.record()
         torch.cuda.synchronize()
@@ -129,13 +213,26 @@ class SLAM:
 
         self.gaussians = self.frontend.gaussians
         kf_indices = self.frontend.kf_indices
+        if config["Training"].get("tracking_pose_experiment"):
+            from utils.tracking_pose_experiment import summarize_tracking_experiment
+
+            backend_queue.put(["stop"])
+            backend_process.join()
+            summarize_tracking_experiment(config, self.frontend.cameras, len(self.dataset), save_dir)
+            return
         ATE = eval_ate(
             self.frontend.cameras,
             self.frontend.kf_indices,
             self.save_dir,
             final=False,
             monocular=self.monocular,
+            make_plots=efficiency is None,
         )
+
+        if efficiency is not None:
+            backend_queue.put(["stop"])
+            backend_process.join()
+            return
 
         rendering_result = eval_rendering(
             self.frontend.cameras,
@@ -147,6 +244,15 @@ class SLAM:
             kf_indices=kf_indices,
             final=False,
         )
+        # rendering_result = eval_rendering(
+        #   self.frontend.cameras,
+        #   self.gaussians,
+        #   self.dataset,
+        #   self.save_dir,
+        #   self.background,
+        #   kf_indices=kf_indices,
+        #   final=False,
+        # )
         columns = ["tag", "psnr", "ssim", "lpips", "RMSE ATE", "FPS"]
         metrics_table = wandb.Table(columns=columns)
         metrics_table.add_data(
@@ -234,7 +340,8 @@ if __name__ == "__main__":
         mkdir_p(config["Results"]["save_dir"])
         current_datetime = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
         path = config["Dataset"]["dataset_path"].split("/")
-        save_dir = os.path.join(config["Results"]["save_dir"],
+        save_dir = os.path.join(
+            config["Results"]["save_dir"],
                                 path[-3] + "_" + path[-2], current_datetime)
         tmp = args.config
         tmp = tmp.split(".")[0]
@@ -255,6 +362,8 @@ if __name__ == "__main__":
     slam = SLAM(config, save_dir=save_dir)
 
     slam.run()
+###################################################################################
+    # 2. ⏱️ 记录系统结束时间并计算总耗时
     wandb.finish()
 
     # All done

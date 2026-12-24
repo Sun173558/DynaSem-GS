@@ -36,6 +36,7 @@ class GaussianModel:
     def __init__(self, sh_degree: int, config=None):
         self.active_sh_degree = 0
         self.max_sh_degree = sh_degree
+        self.semantic_mapping = (config or {}).get("Training", {}).get("semantic_mapping", True)
 
         self._xyz = torch.empty(0, device="cuda")
         self._features_dc = torch.empty(0, device="cuda")
@@ -121,14 +122,16 @@ class GaussianModel:
         image_ab = torch.clamp(image_ab, 0.0, 1.0)
         rgb_raw = (image_ab * 255).byte().permute(
             1, 2, 0).contiguous().cpu().numpy()
-        sem_image = torch.clamp(cam.semantic_image, 0.0, 1.0)
-        sem_raw = (sem_image * 255).byte().permute(
-            1, 2, 0).contiguous().cpu().numpy()
+        sem = None
+        if self.semantic_mapping:
+            sem_image = torch.clamp(cam.semantic_image, 0.0, 1.0)
+            sem_raw = (sem_image * 255).byte().permute(
+                1, 2, 0).contiguous().cpu().numpy()
+            sem = o3d.geometry.Image(sem_raw)
 
         if depthmap is not None:
             rgb = o3d.geometry.Image(rgb_raw.astype(np.uint8))
             depth = o3d.geometry.Image(depthmap.astype(np.float32))
-            sem = o3d.geometry.Image(sem_raw.astype(np.uint8))
         else:
             depth_raw = cam.depth
             if depth_raw is None:
@@ -142,7 +145,6 @@ class GaussianModel:
 
             rgb = o3d.geometry.Image(rgb_raw.astype(np.uint8))
             depth = o3d.geometry.Image(depth_raw.astype(np.float32))
-            sem = o3d.geometry.Image(sem_raw.astype(np.uint8))
 
         return self.create_pcd_from_image_and_depth(cam, rgb, depth, sem, init)
 
@@ -168,14 +170,6 @@ class GaussianModel:
             convert_rgb_to_intensity=False,
         )
 
-        sem_rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
-            sem,
-            depth,
-            depth_scale=1.0,
-            depth_trunc=100.0,
-            convert_rgb_to_intensity=False,
-        )
-
         W2C = getWorld2View2(cam.R, cam.T).cpu().numpy()
         intrinsic = o3d.camera.PinholeCameraIntrinsic(
             cam.image_width,
@@ -193,23 +187,23 @@ class GaussianModel:
             project_valid_depth_only=True,
         )
 
-        pcd_sem = o3d.geometry.PointCloud.create_from_rgbd_image(
-            sem_rgbd,
-            intrinsic,
-            extrinsic=W2C,
-            project_valid_depth_only=True,
-        )
-
-        assert len(pcd_rgb.points) == len(
-            pcd_sem.points), "RGB and semantic point cloud size mismatch"
-
         indices = np.random.permutation(len(pcd_rgb.points))
         sample_size = int(len(indices) / downsample_factor)
         indices = indices[:sample_size]
 
         pcd_points = np.asarray(pcd_rgb.points)[indices]
         pcd_colors = np.asarray(pcd_rgb.colors)[indices]
-        pcd_semantics = np.asarray(pcd_sem.colors)[indices]
+        pcd_semantics = None
+        if sem is not None:
+            sem_rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+                sem, depth, depth_scale=1.0, depth_trunc=100.0,
+                convert_rgb_to_intensity=False,
+            )
+            pcd_sem = o3d.geometry.PointCloud.create_from_rgbd_image(
+                sem_rgbd, intrinsic, extrinsic=W2C, project_valid_depth_only=True,
+            )
+            assert len(pcd_rgb.points) == len(pcd_sem.points)
+            pcd_semantics = np.asarray(pcd_sem.colors)[indices]
 
         pcd = BasicPointCloud(points=pcd_points,
                               colors=pcd_colors,
@@ -225,11 +219,11 @@ class GaussianModel:
         features[:, :3, 0] = fused_color
         features[:, 3:, 1:] = 0.0
 
-        semantic_color = RGB2SH(torch.from_numpy(pcd.semantics).float().cuda())
-        semantics = torch.zeros((semantic_color.shape[0], 3,
-                                 (self.max_sh_degree + 1)**2)).float().cuda()
-        semantics[:, :3, 0] = semantic_color
-        semantics[:, 3:, 1:] = 0.0
+        semantics = None
+        if self.semantic_mapping:
+            semantic_color = RGB2SH(torch.from_numpy(pcd.semantics).float().cuda())
+            semantics = torch.zeros_like(features)
+            semantics[:, :, 0] = semantic_color
 
         dist2 = (torch.clamp_min(
             distCUDA2(torch.from_numpy(np.asarray(pcd.points)).float().cuda()),
@@ -256,10 +250,10 @@ class GaussianModel:
             1, 2).contiguous().requires_grad_(True))
         new_features_rest = nn.Parameter(features[:, :, 1:].transpose(
             1, 2).contiguous().requires_grad_(True))
-        new_semantic_dc = nn.Parameter(semantics[:, :, 0:1].transpose(
-            1, 2).contiguous().requires_grad_(True))
-        new_semantic_rest = nn.Parameter(semantics[:, :, 1:].transpose(
-            1, 2).contiguous().requires_grad_(True))
+        new_semantic_dc = new_semantic_rest = None
+        if self.semantic_mapping:
+            new_semantic_dc = nn.Parameter(semantics[:, :, 0:1].transpose(1, 2).contiguous())
+            new_semantic_rest = nn.Parameter(semantics[:, :, 1:].transpose(1, 2).contiguous())
 
         new_scaling = nn.Parameter(scales.requires_grad_(True))
         new_rotation = nn.Parameter(rots.requires_grad_(True))
@@ -343,6 +337,8 @@ class GaussianModel:
             },
         ]
 
+        if not self.semantic_mapping:
+            l = [group for group in l if group["name"] not in ("sem_dc", "sem_rest")]
         self.optimizer = torch.optim.Adam(l, lr=0.0, eps=1e-15)
         self.xyz_scheduler_args = get_expon_lr_func(
             lr_init=training_args.position_lr_init * self.spatial_lr_scale,
@@ -517,8 +513,9 @@ class GaussianModel:
         self._xyz = optimizable_tensors["xyz"]
         self._features_dc = optimizable_tensors["f_dc"]
         self._features_rest = optimizable_tensors["f_rest"]
-        self._semantic_dc = optimizable_tensors["sem_dc"]
-        self._semantic_rest = optimizable_tensors["sem_rest"]
+        if self.semantic_mapping:
+            self._semantic_dc = optimizable_tensors["sem_dc"]
+            self._semantic_rest = optimizable_tensors["sem_rest"]
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
@@ -579,19 +576,20 @@ class GaussianModel:
             "xyz": new_xyz,
             "f_dc": new_features_dc,
             "f_rest": new_features_rest,
-            "sem_dc": new_semantic_dc,
-            "sem_rest": new_semantic_rest,
             "opacity": new_opacities,
             "scaling": new_scaling,
             "rotation": new_rotation,
         }
 
+        if self.semantic_mapping:
+            d.update(sem_dc=new_semantic_dc, sem_rest=new_semantic_rest)
         optimizable_tensors = self.cat_tensors_to_optimizer(d)
         self._xyz = optimizable_tensors["xyz"]
         self._features_dc = optimizable_tensors["f_dc"]
         self._features_rest = optimizable_tensors["f_rest"]
-        self._semantic_dc = optimizable_tensors["sem_dc"]
-        self._semantic_rest = optimizable_tensors["sem_rest"]
+        if self.semantic_mapping:
+            self._semantic_dc = optimizable_tensors["sem_dc"]
+            self._semantic_rest = optimizable_tensors["sem_rest"]
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
@@ -632,9 +630,10 @@ class GaussianModel:
         new_features_dc = self._features_dc[selected_pts_mask].repeat(N, 1, 1)
         new_features_rest = self._features_rest[selected_pts_mask].repeat(
             N, 1, 1)
-        new_semantic_dc = self._semantic_dc[selected_pts_mask].repeat(N, 1, 1)
-        new_semantic_rest = self._semantic_rest[selected_pts_mask].repeat(
-            N, 1, 1)
+        new_semantic_dc = new_semantic_rest = None
+        if self.semantic_mapping:
+            new_semantic_dc = self._semantic_dc[selected_pts_mask].repeat(N, 1, 1)
+            new_semantic_rest = self._semantic_rest[selected_pts_mask].repeat(N, 1, 1)
         new_opacity = self._opacity[selected_pts_mask].repeat(N, 1)
 
         new_kf_id = self.unique_kfIDs[selected_pts_mask.cpu()].repeat(N)
@@ -674,8 +673,10 @@ class GaussianModel:
         new_xyz = self._xyz[selected_pts_mask]
         new_features_dc = self._features_dc[selected_pts_mask]
         new_features_rest = self._features_rest[selected_pts_mask]
-        new_semantic_dc = self._semantic_dc[selected_pts_mask]
-        new_semantic_rest = self._semantic_rest[selected_pts_mask]
+        new_semantic_dc = new_semantic_rest = None
+        if self.semantic_mapping:
+            new_semantic_dc = self._semantic_dc[selected_pts_mask]
+            new_semantic_rest = self._semantic_rest[selected_pts_mask]
         new_opacities = self._opacity[selected_pts_mask]
         new_scaling = self._scaling[selected_pts_mask]
         new_rotation = self._rotation[selected_pts_mask]
